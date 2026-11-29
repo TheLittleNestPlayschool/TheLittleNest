@@ -104,7 +104,8 @@ if(allSelected||!selected.has(id))toggleActiveMediaStudent(id);
 });
 actions.refresh();
 });
-list.prepend(button);
+/*  Keep Select All visible above the scrollable student list*/
+list.before(button);
 }
 }
 
