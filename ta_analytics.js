@@ -1,585 +1,176 @@
 import{API_URLS,APP_CONFIG}from'./ta_config.js';
 
-/*   analytics configuration*/
-const DB_NAME='tlnp_usage';
-const DB_VERSION=1;
-const STORE_NAME='sessions';
-const SCHEMA_VERSION=2;
-const IDLE_TIMEOUT_MS=60000;
-const PERSIST_DELAY_MS=250;
-
-let currentSession=null;
-let activeStartedAt=null;
-let isIdle=false;
-let windowFocused=document.hasFocus();
-let idleTimer=null;
-let persistTimer=null;
-let listenersBound=false;
-let sessionFinalized=false;
-let dbPromise=null;
-
-/*   public analytics api*/
+/* NestGuide usage sessions. The server derives identity from the authenticated account.
+   Use a new local queue so old snapshots without an owner are never replayed as another teacher. */
+const DB_NAME='tlnp_usage_v3',STORE='sessions',SCHEMA_VERSION=3;
+const CHECKPOINT_MS=30000,IDLE_MS=60000,MAX_EVENTS=220,MAX_KEEPALIVE=58000,RECOVERY_AGE_MS=15*60000;
+let current=null,timer=null,dbPromise=null,listenersBound=false;
+const now=()=>Date.now();
+const safeKey=v=>typeof v==='string'&&/^[a-zA-Z0-9_ .:-]{1,64}$/.test(v)?v:undefined;
+const numberId=v=>Number.isInteger(Number(v))&&Number(v)>0?Number(v):null;
+function auth(){
+ try{return {token:localStorage.getItem('authToken'),owner:{user_id:numberId(localStorage.getItem('userId')),teacher_id:numberId(localStorage.getItem('teacher_id')),franchise_id:numberId(localStorage.getItem('franchise_id'))}}}
+ catch{return {token:null,owner:{}}}
+}
+const knownOwner=o=>!!(o?.user_id&&o.teacher_id&&o.franchise_id);
+const sameOwner=(a,b)=>knownOwner(a)&&knownOwner(b)&&['user_id','teacher_id','franchise_id'].every(k=>a[k]===b[k]);
+const uuid=()=>globalThis.crypto?.randomUUID?.()||[now().toString(36),Math.random().toString(36).slice(2),Math.random().toString(36).slice(2)].join('-');
+function device(){
+ const ua=navigator.userAgent||'',tablet=/iPad|Tablet|Android(?!.*Mobile)/i.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+ return {device_type:tablet?'tablet':/Mobi|Android|iPhone|iPod/i.test(ua)?'mobile':'desktop',
+ platform:/Android/i.test(ua)?'Android':/iPhone|iPad|iPod/i.test(ua)||tablet&&navigator.platform==='MacIntel'?'iOS':/Windows/i.test(ua)?'Windows':/Mac/i.test(ua)?'macOS':/Linux/i.test(ua)?'Linux':'other',
+ browser:/Edg|EdgiOS|EdgA/i.test(ua)?'Edge':/Firefox|FxiOS/i.test(ua)?'Firefox':/Chrome|CriOS/i.test(ua)?'Chrome':/Safari/i.test(ua)?'Safari':'other'};
+}
+function tick(s,t=now()){
+ if(!s||s.finalized)return;
+ t=Math.max(t,s.lastTick);
+ if(s.visible&&s.focused)s.data.active_duration_ms+=Math.max(0,Math.min(t,s.lastInput+IDLE_MS)-s.lastTick);
+ s.lastTick=t;s.data.total_duration_ms=Math.max(0,t-s.data.started_at_);
+ s.data.active_duration_ms=Math.min(s.data.active_duration_ms,s.data.total_duration_ms);
+}
+function append(s,type,details={}){
+ const t=Math.max(now(),s.data.last_event_at);tick(s,t);
+ s.data.events.push({seq:s.data.events.length+1,type,at_ms:Math.max(0,t-s.data.started_at_),occurred_at:t,...details});
+ s.data.event_count=s.data.events.length;s.data.last_event_at=t;
+}
+function detailsSafe(input={}){
+ const out={};
+ for(const k of ['module','action','control','target']){const v=safeKey(input[k]);if(v)out[k]=v}
+ if(numberId(input.session_id))out.session_id=numberId(input.session_id);
+ if(Number.isFinite(input.duration_ms)&&input.duration_ms>=0)out.duration_ms=input.duration_ms;
+ const data={};
+ for(const k of ['reason','input_type','stage_zone','stage_position','stage_side','stage_distance']){const v=safeKey(input.data?.[k]);if(v)data[k]=v}
+ if(typeof input.data?.checked==='boolean')data.checked=input.data.checked;
+ if(Number.isInteger(input.data?.selected_index)&&input.data.selected_index>=-1)data.selected_index=input.data.selected_index;
+ if(Object.keys(data).length)out.data=data;
+ return out;
+}
+function contextSafe(input={}){
+ const out={};
+ for(const k of ['teacher_state','today_day_name','current_time']){const v=safeKey(input[k]);if(v)out[k]=v}
+ for(const k of ['relevant_session_id','expected_student_count','attendance_record_count','attendance_completion_count','location_student_count'])if(Number.isInteger(input[k])&&input[k]>=0)out[k]=input[k];
+ return out;
+}
+function snapshot(s){
+ tick(s);s.data.viewport_width=window.innerWidth||0;s.data.viewport_height=window.innerHeight||0;
+ return {...s.data,events:s.data.events.map(e=>({...e,data:e.data?{...e.data}:undefined})),session_context:{...s.data.session_context}};
+}
+function openDB(){
+ if(dbPromise)return dbPromise;
+ dbPromise=new Promise((resolve,reject)=>{
+  if(!globalThis.indexedDB){reject(new Error('Storage unavailable'));return}
+  const req=indexedDB.open(DB_NAME,1);
+  req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(STORE))req.result.createObjectStore(STORE,{keyPath:'session_uuid'})};
+  req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);req.onblocked=()=>reject(new Error('Storage blocked'));
+ }).catch(e=>{dbPromise=null;throw e});
+ return dbPromise;
+}
+async function storeAction(mode,action){
+ const db=await openDB();return new Promise((resolve,reject)=>{
+  const tx=db.transaction(STORE,mode),req=action(tx.objectStore(STORE));let result;
+  req.onsuccess=()=>{result=req.result};req.onerror=()=>reject(req.error);
+  tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+ });
+}
+function persist(s,data){
+ if(!knownOwner(s.owner))return Promise.resolve();
+ return storeAction('readwrite',os=>os.put({session_uuid:data.session_uuid,owner:s.owner,saved_at:now(),payload:data})).catch(()=>{});
+}
+function remove(uuid){return storeAction('readwrite',os=>os.delete(uuid)).catch(()=>{})}
+async function upload(token,data,keepalive=false){
+ if(!token||navigator.onLine===false)return false;
+ const body=JSON.stringify(data);
+ try{
+  const res=await fetch(API_URLS.usageSession,{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json',Authorization:'Bearer '+token},body,cache:'no-store',keepalive:keepalive&&new Blob([body]).size<=MAX_KEEPALIVE});
+  if(!res.ok)return false;
+  return (await res.json().catch(()=>null))?.success===true;
+ }catch{return false}
+}
+function drain(s){
+ if(s.sending||!s.pending)return;
+ const next=s.pending;s.pending=null;s.sending=true;
+ void (async()=>{try{
+  const ok=await upload(s.token,next.data,next.final);
+  if(ok&&next.final){await next.persisted;await remove(next.data.session_uuid)}
+ }finally{s.sending=false;drain(s)}})();
+}
+function checkpoint(s=current,{final=false,unloading=false}={}){
+ if(!s)return;
+ const data=snapshot(s),persisted=persist(s,data);
+ if(unloading){s.pending=null;void upload(s.token,data,true).then(async ok=>{if(ok&&final){await persisted;await remove(data.session_uuid)}});return}
+ s.pending={data,final,persisted};drain(s);
+}
+let recovering=false;
+async function retryPending(s){
+ if(recovering||!knownOwner(s.owner)||navigator.onLine===false)return;
+ recovering=true;
+ try{
+  const records=await storeAction('readonly',os=>os.getAll());
+  for(const item of records||[]){
+   if(auth().token!==s.token||!sameOwner(auth().owner,s.owner))break;
+   if(!sameOwner(item.owner,s.owner)||item.session_uuid===current?.data.session_uuid||!item.payload)continue;
+   let data=item.payload;
+   if(data.ended_at__==null){
+    if(now()-item.saved_at<RECOVERY_AGE_MS)continue;
+    const end=Math.max(data.started_at_,data.last_event_at,data.started_at_+(data.total_duration_ms||0));
+    data={...data,ended_at__:end,total_duration_ms:end-data.started_at_,end_reason:'recovered_unclean_exit',is_complete:false};
+   }
+   if(await upload(s.token,data))await remove(item.session_uuid);
+  }
+ }catch{/* Storage or network failures cannot interrupt teaching. */}finally{recovering=false}
+}
+function finish(reason,unloading=false){
+ const s=current;if(!s)return false;
+ append(s,'session_ended',{data:{reason:safeKey(reason)||'manual'}});
+ s.data.ended_at__=s.data.last_event_at;s.data.end_reason=safeKey(reason)||'manual';s.data.is_complete=true;s.finalized=true;
+ clearInterval(timer);timer=null;current=null;checkpoint(s,{final:true,unloading});return true;
+}
 export async function startAnalyticsSession(){
-    if(currentSession){return currentSession;}
-    const now=Date.now();
-    currentSession={
-        session_uuid:createSessionUuid(),
-        schema_version:SCHEMA_VERSION,
-        started_at:now,
-        ended_at:null,
-        last_event_at:now,
-        total_duration_ms:0,
-        active_duration_ms:0,
-        event_count:0,
-        end_reason:null,
-        is_complete:false,
-        app_version:APP_CONFIG.appVersion||'',
-        device_type:getDeviceType(),
-        platform:getPlatform(),
-        browser:getBrowser(),
-        screen_width:window.screen?.width||0,
-        screen_height:window.screen?.height||0,
-        viewport_width:window.innerWidth||0,
-        viewport_height:window.innerHeight||0,
-        language:navigator.language||'',
-        timezone:getTimezone(),
-        online_at_start:navigator.onLine,
-        session_context:{},
-        events:[]
-    };
-    sessionFinalized=false;
-    isIdle=false;
-    windowFocused=document.hasFocus();
-    bindAnalyticsListeners();
-    if(canCountActiveTime()){startActivePeriod(now);}
-    resetIdleTimer();
-    addEvent('app_started');
-    await persistCurrentSession();
-    void retryPendingSessions(currentSession.session_uuid);
-    return currentSession;
+ const a=auth();if(!a.token)return null;
+ if(current?.token===a.token)return current.data;
+ if(current)finish('account_change');
+ const t=now();
+ current={token:a.token,owner:a.owner,lastTick:t,lastInput:t,visible:!document.hidden,focused:document.hasFocus(),finalized:false,pending:null,sending:false,
+ data:{session_uuid:uuid(),schema_version:SCHEMA_VERSION,started_at_:t,ended_at__:null,last_event_at:t,total_duration_ms:0,active_duration_ms:0,event_count:0,end_reason:'',is_complete:false,
+ app_version:APP_CONFIG.appVersion||'',...device(),screen_width:window.screen?.width||0,screen_height:window.screen?.height||0,viewport_width:window.innerWidth||0,viewport_height:window.innerHeight||0,language:navigator.language||'',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||APP_CONFIG.timeZone||'',online_at_start:navigator.onLine,session_context:{},events:[]}};
+ bindListeners();append(current,'app_started');checkpoint();
+ const s=current;void retryPending(s);
+ timer=setInterval(()=>{if(!current)return;if(auth().token!==current.token){finish('account_change');return}checkpoint();void retryPending(current)},CHECKPOINT_MS);
+ return current.data;
 }
-
 export function setAnalyticsContext(context={}){
-    if(!currentSession||sessionFinalized){return;}
-    currentSession.session_context={...currentSession.session_context,...context};
-    schedulePersist();
+ if(current)current.data.session_context={...current.data.session_context,...contextSafe(context)};
 }
-
 export function trackAnalyticsEvent(type,details={}){
-    if(!currentSession||sessionFinalized){return;}
-    addEvent(type,details);
+ if(!current||!safeKey(type)||auth().token!==current.token)return;
+ if(current.data.events.length>=MAX_EVENTS-1){
+  const context={...current.data.session_context};finish('event_limit');void startAnalyticsSession();setAnalyticsContext(context);
+ }
+ if(current)append(current,type,detailsSafe(details));
 }
-
-export function markAnalyticsReady(){addEvent('app_ready');}
-
-export async function finishAnalyticsSession(reason='manual'){
-    const payload=finalizeSession(reason,true);
-    if(!payload){return false;}
-    try{
-        await uploadPayload(payload);
-        await deleteSession(payload.session_uuid);
-        return true;
-    }catch(error){
-        console.warn('Analytics upload failed. Session kept locally.',error);
-        return false;
-    }
+export function markAnalyticsReady(){trackAnalyticsEvent('app_ready');checkpoint()}
+export async function finishAnalyticsSession(reason='manual'){return finish(reason)}
+function activity(){if(!current)return;tick(current);current.lastInput=now()}
+function controlInfo(target){
+ const t=target?.closest?.('button,a,input,select,textarea,[role="button"],[data-action],.teacher-module-header');if(!t)return null;
+ const module=t.closest?.('[data-module-id]')?.dataset?.moduleId;
+ const key=t.dataset?.analyticsControl||t.dataset?.action||t.getAttribute?.('name')||t.id||Array.from(t.classList||[]).find(v=>v.startsWith('teacher-'))||'';
+ return {module:safeKey(module),control:safeKey(key),action:safeKey(t.dataset?.action)||(t.classList?.contains('teacher-module-header')?'select_module':undefined),target:safeKey(t.tagName?.toLowerCase()),data:{stage_zone:safeKey(t.closest?.('[data-stage-zone]')?.dataset?.stageZone)}};
 }
-
-/*   event capture*/
-function bindAnalyticsListeners(){
-    if(listenersBound){return;}
-    listenersBound=true;
-    document.addEventListener('click',handleClick,true);
-    document.addEventListener('change',handleChange,true);
-    document.addEventListener('pointerdown',markUserActivity,{capture:true,passive:true});
-    document.addEventListener('keydown',markUserActivity,true);
-    document.addEventListener('touchstart',markUserActivity,{capture:true,passive:true});
-    document.addEventListener('scroll',markUserActivity,{capture:true,passive:true});
-    document.addEventListener('visibilitychange',handleVisibilityChange);
-    window.addEventListener('focus',handleWindowFocus);
-    window.addEventListener('blur',handleWindowBlur);
-    window.addEventListener('online',handleOnline);
-    window.addEventListener('offline',handleOffline);
-    window.addEventListener('error',handleJavascriptError);
-    window.addEventListener('unhandledrejection',handleUnhandledRejection);
-    window.addEventListener('pagehide',handlePageHide);
-    window.addEventListener('pageshow',handlePageShow);
-}
-
-function handleClick(event){
-    markUserActivity();
-    const target=getMeaningfulTarget(event.target);
-    if(!target){return;}
-    addEvent('click',getTargetInfo(target));
-}
-
-function handleChange(event){
-    markUserActivity();
-    const target=event.target instanceof Element?event.target:null;
-    if(!target){return;}
-    const targetInfo=getTargetInfo(target);
-    const control=targetInfo.control||getControlKey(target);
-    const data={...(targetInfo.data||{}),field_name:control};
-    if(target instanceof HTMLInputElement||target instanceof HTMLTextAreaElement){
-        data.input_type=target instanceof HTMLInputElement?target.type:'textarea';
-        if(target instanceof HTMLInputElement&&(target.type==='checkbox'||target.type==='radio')){
-            data.checked=target.checked;
-        }else{
-            data.character_count=String(target.value||'').length;
-        }
-    }
-    if(target instanceof HTMLSelectElement){data.selected_index=target.selectedIndex;}
-    addEvent('input_change',{...targetInfo,data});
-}
-
-function getMeaningfulTarget(rawTarget){
-    if(!(rawTarget instanceof Element)){return null;}
-    return rawTarget.closest('button,a,input,select,textarea,label,[role="button"],[data-action],.teacher-module-header')||rawTarget;
-}
-
-function getTargetInfo(target){
-    const moduleCard=target.closest?.('[data-module-id]')||null;
-    const moduleId=moduleCard?.dataset?.moduleId||null;
-    const control=getControlKey(target);
-    const entityContext=getEntityContext(target,moduleCard);
-    const stageZone=target.closest?.('[data-stage-zone]')?.dataset?.stageZone||null;
-    const action=getAction(target,control);
-    return compactObject({
-        module:moduleId,
-        action,
-        control,
-        target:target.tagName?target.tagName.toLowerCase():null,
-        target_id:target.id||null,
-        student_id:entityContext.student_id,
-        session_id:entityContext.session_id,
-        data:{
-            class_name:target.classList?Array.from(target.classList).slice(0,8).join(' '):null,
-            role:target.getAttribute?.('role')||null,
-            aria_label:target.getAttribute?.('aria-label')||null,
-            stage_zone:stageZone,
-            stage_position:moduleCard?.dataset?.stagePosition||null,
-            stage_side:moduleCard?.dataset?.stageSide||null,
-            stage_distance:moduleCard?.dataset?.stageDistance||null
-        }
-    })||{};
-}
-
-function getEntityContext(target,moduleCard){
-    const context={};
-    const entityNode=target.closest?.('[data-student-id],[data-session-id]')||target;
-    const directStudentId=toPositiveInteger(entityNode?.dataset?.studentId);
-    const directSessionId=toPositiveInteger(entityNode?.dataset?.sessionId);
-    if(directStudentId){context.student_id=directStudentId;}
-    if(directSessionId){context.session_id=directSessionId;}
-
-    if(target instanceof HTMLSelectElement){applySelectEntityContext(target,context);}
-    if(moduleCard){
-        moduleCard.querySelectorAll('select').forEach(select=>{
-            if(select instanceof HTMLSelectElement){applySelectEntityContext(select,context);}
-        });
-    }
-
-    return context;
-}
-
-function applySelectEntityContext(select,context){
-    const selectedId=toPositiveInteger(select.value);
-    if(!selectedId){return;}
-    const control=getControlKey(select);
-    if(isStudentControl(control)){context.student_id=selectedId;}
-    if(isSessionControl(control)){context.session_id=selectedId;}
-}
-
-function isStudentControl(control){return/(student|child|learner)/i.test(control||'');}
-function isSessionControl(control){return/(session|class_session)/i.test(control||'');}
-
-function getControlKey(target){
-    const explicit=target.dataset?.analyticsControl||target.dataset?.action||target.getAttribute?.('name')||target.id||'';
-    if(explicit){return normalizeKey(explicit);}
-    const label=getControlLabel(target);
-    if(label){return normalizeKey(label);}
-    const className=target.classList?Array.from(target.classList).find(name=>name.startsWith('teacher-')):'';
-    return className?normalizeKey(className.replace(/^teacher-/,'')):null;
-}
-
-function getControlLabel(target){
-    const aria=target.getAttribute?.('aria-label');
-    if(aria){return aria;}
-    if(target instanceof HTMLButtonElement){return target.textContent?.trim()||'';}
-    if(target instanceof HTMLInputElement||target instanceof HTMLTextAreaElement){
-        if(target.placeholder){return target.placeholder;}
-    }
-    const label=target.closest?.('label');
-    if(label){
-        const span=label.querySelector('span');
-        const text=(span?.textContent||label.textContent||'').trim();
-        if(text){return text;}
-    }
-    return'';
-}
-
-function getAction(target,control){
-    const explicit=target.dataset?.action||target.getAttribute?.('name');
-    if(explicit){return normalizeKey(explicit);}
-    if(target.classList?.contains('teacher-module-header')){return'select_module';}
-    if(target.classList?.contains('teacher-stage-layout-toggle')){return'toggle_layout';}
-    if(target instanceof HTMLButtonElement&&control){return control;}
-    return null;
-}
-
-function normalizeKey(value){
-    const normalized=String(value||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
-    return normalized||null;
-}
-
-function toPositiveInteger(value){
-    const number=Number(value);
-    return Number.isInteger(number)&&number>0?number:null;
-}
-
-function compactObject(value){
-    if(Array.isArray(value)){
-        const result=value.map(item=>compactObject(item)).filter(item=>item!==undefined);
-        return result.length?result:undefined;
-    }
-    if(value&&typeof value==='object'){
-        const result={};
-        Object.entries(value).forEach(([key,item])=>{
-            const cleaned=compactObject(item);
-            if(cleaned!==undefined){result[key]=cleaned;}
-        });
-        return Object.keys(result).length?result:undefined;
-    }
-    if(value===null||value===undefined||value===''){return undefined;}
-    return value;
-}
-
-/*   activity timing*/
-function markUserActivity(){
-    if(!currentSession||sessionFinalized){return;}
-    const now=Date.now();
-    if(isIdle){
-        isIdle=false;
-        if(canCountActiveTime()){startActivePeriod(now);}
-        addEvent('idle_ended');
-    }
-    resetIdleTimer();
-}
-
-function resetIdleTimer(){
-    clearIdleTimer();
-    if(!currentSession||sessionFinalized||document.visibilityState!=='visible'||!windowFocused){return;}
-    idleTimer=window.setTimeout(()=>{
-        if(!currentSession||sessionFinalized||isIdle||!canCountActiveTime()){return;}
-        const now=Date.now();
-        stopActivePeriod(now);
-        isIdle=true;
-        addEvent('idle_started');
-        void persistCurrentSession();
-    },IDLE_TIMEOUT_MS);
-}
-
-function clearIdleTimer(){
-    if(idleTimer===null){return;}
-    window.clearTimeout(idleTimer);
-    idleTimer=null;
-}
-
-function canCountActiveTime(){return document.visibilityState==='visible'&&windowFocused&&!isIdle;}
-function startActivePeriod(now=Date.now()){if(activeStartedAt!==null){return;}activeStartedAt=now;}
-function stopActivePeriod(now=Date.now()){
-    if(!currentSession||activeStartedAt===null){return;}
-    currentSession.active_duration_ms+=Math.max(0,now-activeStartedAt);
-    activeStartedAt=null;
-}
-
-/*   lifecycle*/
-function handleVisibilityChange(){
-    if(!currentSession||sessionFinalized){return;}
-    const now=Date.now();
-    if(document.visibilityState==='hidden'){
-        stopActivePeriod(now);
-        clearIdleTimer();
-        addEvent('app_hidden');
-        void persistCurrentSession();
-        return;
-    }
-    isIdle=false;
-    if(canCountActiveTime()){startActivePeriod(now);}
-    resetIdleTimer();
-    addEvent('app_visible');
-}
-
-function handleWindowFocus(){
-    if(!currentSession||sessionFinalized){return;}
-    windowFocused=true;
-    isIdle=false;
-    const now=Date.now();
-    if(canCountActiveTime()){startActivePeriod(now);}
-    resetIdleTimer();
-    addEvent('window_focus');
-}
-
-function handleWindowBlur(){
-    if(!currentSession||sessionFinalized){return;}
-    windowFocused=false;
-    stopActivePeriod(Date.now());
-    clearIdleTimer();
-    addEvent('window_blur');
-    void persistCurrentSession();
-}
-
-function handleOnline(){addEvent('online');}
-function handleOffline(){addEvent('offline');void persistCurrentSession();}
-function handleJavascriptError(event){
-    addEvent('javascript_error',{data:{message:event.message||'Unknown JavaScript error',source:event.filename||null,line:event.lineno||null,column:event.colno||null}});
-    void persistCurrentSession();
-}
-
-function handleUnhandledRejection(event){
-    const reason=event.reason instanceof Error?event.reason.message:String(event.reason||'Unhandled promise rejection');
-    addEvent('unhandled_rejection',{data:{message:reason}});
-    void persistCurrentSession();
-}
-
-function handlePageHide(event){
-    if(!currentSession||sessionFinalized){return;}
-    if(event.persisted){
-        stopActivePeriod(Date.now());
-        addEvent('app_bfcache_hidden');
-        void persistCurrentSession();
-        return;
-    }
-    const payload=finalizeSession('pagehide',true);
-    if(payload){void uploadPayloadKeepalive(payload);}
-}
-
-function handlePageShow(event){
-    if(!event.persisted||!currentSession||sessionFinalized){return;}
-    windowFocused=document.hasFocus();
-    isIdle=false;
-    if(canCountActiveTime()){startActivePeriod(Date.now());}
-    resetIdleTimer();
-    addEvent('app_bfcache_restored');
-}
-
-/*   session events*/
-function addEvent(type,details={}){
-    if(!currentSession||sessionFinalized){return;}
-    const now=Date.now();
-    const event={seq:currentSession.events.length+1,type,at_ms:Math.max(0,now-currentSession.started_at),occurred_at:now};
-    ['module','action','control','target','target_id','student_id','session_id','duration_ms','data'].forEach(field=>{
-        if(details[field]!==undefined&&details[field]!==null){event[field]=details[field];}
-    });
-    const cleanedEvent=compactObject(event)||event;
-    currentSession.events.push(cleanedEvent);
-    currentSession.last_event_at=now;
-    currentSession.event_count=currentSession.events.length;
-    schedulePersist();
-}
-
-function finalizeSession(reason,isComplete){
-    if(!currentSession||sessionFinalized){return null;}
-    const now=Date.now();
-    stopActivePeriod(now);
-    clearIdleTimer();
-    addEvent('session_ended',{data:{reason}});
-    currentSession.ended_at=now;
-    currentSession.total_duration_ms=Math.max(0,now-currentSession.started_at);
-    currentSession.end_reason=reason;
-    currentSession.is_complete=isComplete;
-    currentSession.event_count=currentSession.events.length;
-    sessionFinalized=true;
-    if(persistTimer!==null){window.clearTimeout(persistTimer);persistTimer=null;}
-    const snapshot=buildStoredSnapshot();
-    void putSession(snapshot);
-    return buildUploadPayload(snapshot);
-}
-
-/*   local persistence*/
-function schedulePersist(){
-    if(!currentSession||sessionFinalized){return;}
-    if(persistTimer!==null){window.clearTimeout(persistTimer);}
-    persistTimer=window.setTimeout(()=>{persistTimer=null;void persistCurrentSession();},PERSIST_DELAY_MS);
-}
-
-async function persistCurrentSession(){
-    if(!currentSession){return;}
-    try{await putSession(buildStoredSnapshot());}
-    catch(error){console.warn('Analytics local save failed:',error);}
-}
-
-function buildStoredSnapshot(){
-    if(!currentSession){return null;}
-    const now=Date.now();
-    const activeDuration=currentSession.active_duration_ms+(activeStartedAt!==null?Math.max(0,now-activeStartedAt):0);
-    return{
-        ...currentSession,
-        total_duration_ms:currentSession.ended_at?currentSession.total_duration_ms:Math.max(0,now-currentSession.started_at),
-        active_duration_ms:activeDuration,
-        event_count:currentSession.events.length,
-        events:currentSession.events.map(event=>({...event,data:event.data?{...event.data}:undefined})),
-        session_context:{...currentSession.session_context}
-    };
-}
-
-function openDatabase(){
-    if(dbPromise){return dbPromise;}
-    dbPromise=new Promise((resolve,reject)=>{
-        const request=indexedDB.open(DB_NAME,DB_VERSION);
-        request.onupgradeneeded=()=>{
-            const db=request.result;
-            if(!db.objectStoreNames.contains(STORE_NAME)){db.createObjectStore(STORE_NAME,{keyPath:'session_uuid'});}
-        };
-        request.onsuccess=()=>resolve(request.result);
-        request.onerror=()=>reject(request.error);
-    });
-    return dbPromise;
-}
-
-async function putSession(session){
-    if(!session){return;}
-    const db=await openDatabase();
-    return new Promise((resolve,reject)=>{
-        const transaction=db.transaction(STORE_NAME,'readwrite');
-        transaction.objectStore(STORE_NAME).put(session);
-        transaction.oncomplete=resolve;
-        transaction.onerror=()=>reject(transaction.error);
-    });
-}
-
-async function getAllSessions(){
-    const db=await openDatabase();
-    return new Promise((resolve,reject)=>{
-        const request=db.transaction(STORE_NAME,'readonly').objectStore(STORE_NAME).getAll();
-        request.onsuccess=()=>resolve(Array.isArray(request.result)?request.result:[]);
-        request.onerror=()=>reject(request.error);
-    });
-}
-
-async function deleteSession(sessionUuid){
-    const db=await openDatabase();
-    return new Promise((resolve,reject)=>{
-        const transaction=db.transaction(STORE_NAME,'readwrite');
-        transaction.objectStore(STORE_NAME).delete(sessionUuid);
-        transaction.oncomplete=resolve;
-        transaction.onerror=()=>reject(transaction.error);
-    });
-}
-
-/*   upload and retry*/
-async function retryPendingSessions(currentUuid){
-    let sessions=[];
-    try{sessions=await getAllSessions();}
-    catch(error){console.warn('Unable to read pending analytics sessions:',error);return;}
-    for(const storedSession of sessions){
-        if(storedSession.session_uuid===currentUuid){continue;}
-        const session=recoverIncompleteSession(storedSession);
-        try{
-            await uploadPayload(buildUploadPayload(session));
-            await deleteSession(session.session_uuid);
-        }catch(error){console.warn('Pending analytics upload failed:',error);}
-    }
-}
-
-function recoverIncompleteSession(session){
-    if(session.ended_at){return session;}
-    const recoveredEnd=session.last_event_at||session.started_at;
-    return{
-        ...session,
-        ended_at:recoveredEnd,
-        total_duration_ms:Math.max(0,recoveredEnd-session.started_at),
-        end_reason:'recovered_unclean_exit',
-        is_complete:false
-    };
-}
-
-function buildUploadPayload(session){
-    return{
-        session_uuid:session.session_uuid,
-        schema_version:session.schema_version,
-        started_at_:session.started_at,
-        ended_at__:session.ended_at,
-        last_event_at:session.last_event_at,
-        total_duration_ms:session.total_duration_ms,
-        active_duration_ms:session.active_duration_ms,
-        event_count:session.event_count,
-        end_reason:session.end_reason,
-        is_complete:session.is_complete,
-        app_version:session.app_version,
-        device_type:session.device_type,
-        platform:session.platform,
-        browser:session.browser,
-        screen_width:session.screen_width,
-        screen_height:session.screen_height,
-        viewport_width:session.viewport_width,
-        viewport_height:session.viewport_height,
-        language:session.language,
-        timezone:session.timezone,
-        online_at_start:session.online_at_start,
-        session_context:session.session_context,
-        events:session.events
-    };
-}
-
-async function uploadPayload(payload){
-    const authToken=localStorage.getItem('authToken');
-    if(!authToken){throw new Error('No Teacher App auth token available.');}
-    const response=await fetch(API_URLS.usageSession,{
-        method:'POST',
-        headers:{'Accept':'application/json','Content-Type':'application/json','Authorization':`Bearer ${authToken}`},
-        body:JSON.stringify(payload)
-    });
-    let data=null;
-    try{data=await response.json();}catch{data=null;}
-    if(!response.ok||data?.success!==true){
-        throw new Error(data?.message||data?.error||`Usage upload failed with status ${response.status}.`);
-    }
-    return data;
-}
-
-async function uploadPayloadKeepalive(payload){
-    const authToken=localStorage.getItem('authToken');
-    if(!authToken){return;}
-    try{
-        const response=await fetch(API_URLS.usageSession,{
-            method:'POST',
-            keepalive:true,
-            headers:{'Accept':'application/json','Content-Type':'application/json','Authorization':`Bearer ${authToken}`},
-            body:JSON.stringify(payload)
-        });
-        if(!response.ok){return;}
-        let data=null;
-        try{data=await response.json();}catch{data=null;}
-        if(data?.success===true){await deleteSession(payload.session_uuid);}
-    }catch{/*   local copy remains for retry*/}
-}
-
-/*   device details*/
-function createSessionUuid(){
-    if(globalThis.crypto&&typeof globalThis.crypto.randomUUID==='function'){return globalThis.crypto.randomUUID();}
-    return[Date.now().toString(36),Math.random().toString(36).slice(2),Math.random().toString(36).slice(2)].join('-');
-}
-
-function getDeviceType(){
-    const userAgent=navigator.userAgent||'';
-    if(/iPad|Tablet/i.test(userAgent)){return'tablet';}
-    if(/Mobi|Android|iPhone/i.test(userAgent)){return'mobile';}
-    return'desktop';
-}
-
-function getPlatform(){return navigator.userAgentData?.platform||navigator.platform||'';}
-function getBrowser(){
-    const userAgent=navigator.userAgent||'';
-    if(/Edg\//.test(userAgent)){return'Edge';}
-    if(/OPR\//.test(userAgent)){return'Opera';}
-    if(/Chrome\//.test(userAgent)&&!/Edg\//.test(userAgent)){return'Chrome';}
-    if(/Firefox\//.test(userAgent)){return'Firefox';}
-    if(/Safari\//.test(userAgent)&&!/Chrome\//.test(userAgent)){return'Safari';}
-    return'Unknown';
-}
-
-function getTimezone(){
-    try{return Intl.DateTimeFormat().resolvedOptions().timeZone||APP_CONFIG.timeZone||'';}
-    catch{return APP_CONFIG.timeZone||'';}
+function handleClick(e){activity();const d=controlInfo(e.target);if(d)trackAnalyticsEvent('click',d)}
+function handleChange(e){activity();const t=e.target,d=controlInfo(t);if(!d)return;const type=t.tagName==='TEXTAREA'?'textarea':t.tagName==='INPUT'?t.type:t.tagName==='SELECT'?'select':'other';d.data={...d.data,input_type:safeKey(type)};if(type==='checkbox'||type==='radio')d.data.checked=!!t.checked;if(type==='select')d.data.selected_index=t.selectedIndex;trackAnalyticsEvent('input_change',d)}
+function bindListeners(){
+ if(listenersBound)return;listenersBound=true;
+ for(const event of ['pointerdown','keydown','touchstart','scroll'])window.addEventListener(event,activity,{capture:true,passive:true});
+ document.addEventListener('click',handleClick,true);document.addEventListener('change',handleChange,true);
+ document.addEventListener('visibilitychange',()=>{if(!current)return;tick(current);current.visible=!document.hidden;if(current.visible)current.lastInput=now();trackAnalyticsEvent(current.visible?'app_visible':'app_hidden');checkpoint()});
+ window.addEventListener('focus',()=>{if(!current)return;tick(current);current.focused=true;current.lastInput=now();trackAnalyticsEvent('window_focus')});
+ window.addEventListener('blur',()=>{if(!current)return;tick(current);current.focused=false;trackAnalyticsEvent('window_blur');checkpoint()});
+ window.addEventListener('online',()=>{if(!current)return;trackAnalyticsEvent('online');checkpoint();void retryPending(current)});
+ window.addEventListener('offline',()=>{trackAnalyticsEvent('offline');checkpoint()});
+ window.addEventListener('error',()=>trackAnalyticsEvent('javascript_error'));
+ window.addEventListener('unhandledrejection',()=>trackAnalyticsEvent('unhandled_rejection'));
+ window.addEventListener('storage',e=>{if(e.key==='authToken'&&current&&auth().token!==current.token)finish('account_change')});
+ window.addEventListener('pagehide',e=>{if(e.persisted){if(current){tick(current);current.visible=false;checkpoint(current,{unloading:true})}}else finish('pagehide',true)});
+ window.addEventListener('pageshow',e=>{if(e.persisted&&current){tick(current);current.visible=!document.hidden;current.focused=document.hasFocus();current.lastInput=now();checkpoint()}});
 }
