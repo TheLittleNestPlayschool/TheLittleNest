@@ -6,6 +6,7 @@ import{API_URLS}from'./ta_config.js';
 import{getTodayDate}from'./ta_startup_helpers.js';
 import{renderAttendanceModule}from'./ta_attendance.js';
 import{renderMediaModule}from'./ta_media.js';
+import{getMediaSession,clearSelectedMediaSession,clearSavedMedia,clearMediaSaveProgress,setAvailableSessions}from'./ta_media_session.js';
 import{renderMomentsModule}from'./ta_moments.js';
 import{renderReceiptUploadModule}from'./ta_receipt_upload.js';
 import{renderTeacherResourcesModule}from'./ta_teacher_resources.js';
@@ -77,7 +78,10 @@ stage.innerHTML=`
 <button type="button" class="teacher-home-back" id="teacherHomeBack">← Back</button>
 <div id="teacherHomeWorkspace"></div>
 </section>`;
-document.getElementById('teacherHomeBack')?.addEventListener('click',renderTeacherHome);
+document.getElementById('teacherHomeBack')?.addEventListener('click',()=>{
+if(taskId==='media'&&!leaveMediaTask())return;
+renderTeacherHome();
+});
 setActiveWorkspace('teacherHomeWorkspace');
 try{
 await Promise.resolve(task.renderer(getState()));
@@ -86,6 +90,29 @@ console.error('Teacher task failed:',error);
 const workspace=document.getElementById('teacherHomeWorkspace');
 if(workspace)workspace.textContent=error instanceof Error?error.message:'Unable to open task.';
 }
+}
+
+function leaveMediaTask(){
+const session=getMediaSession();
+// Do not navigate while an upload or asynchronous class load is still running.
+if(session.isSaving||session.saveProgress.visible){
+window.alert('Please wait until the media save finishes.');
+return false;
+}
+if(session.isLoadingSessions||session.isLoadingTask){
+window.alert('Please wait until the class information finishes loading.');
+return false;
+}
+if(session.items.length&&!session.items.every(item=>item.saveStatus==='saved')){
+if(!window.confirm('Leave Capture Media? Unsaved media selections will be discarded. Your original files will not be deleted.'))return false;
+}
+clearSavedMedia();
+clearSelectedMediaSession();
+clearMediaSaveProgress();
+setAvailableSessions([]);
+session.sessionLoadError=null;
+session.saveError=null;
+return true;
 }
 
 function getAttendanceStatus(){
