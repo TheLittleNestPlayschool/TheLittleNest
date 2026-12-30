@@ -13,7 +13,15 @@ const check = (key,label,required=false) => '<label class="en-check"><input type
 const person = (key,label) => field(key+'_name',label) + field(key+'_relationship','Relationship to child') + field(key+'_phone','Phone','tel');
 const optional = (key,label,content) => check(key,label) + '<div class="en-grid" data-optional="' + key + '" hidden>' + content + '</div>';
 const section = (title,content) => { const id='en-section-'+title.toLowerCase().replace(/[^a-z0-9]+/g,'-'); return '<section class="en-section" role="group" aria-labelledby="'+id+'"><h3 class="en-section-heading" id="'+id+'">'+escape(title)+'</h3><div class="en-grid">'+content+'</div></section>'; };
-const programLabel = p => p === 'special_needs' ? 'Special needs' : 'Regular';
+const programLabel = p => p === 'special_needs' ? 'Special Needs' : 'Regular';
+function sessionProgram(session, capacity) {
+    return String(session?.program_type || capacity?.program_type || '').trim().toLowerCase();
+}
+function availableSeats(capacity) {
+    if (capacity?.free == null || String(capacity.free).trim() === '') return null;
+    const count = Number(capacity.free);
+    return Number.isFinite(count) ? Math.max(0, count) : null;
+}
 const dayLabel = session => (session.scheduled_days || []).join(', ') + ' · ' + session.start_time_slot + '–' + session.end_time_slot;
 const phone = x => String(x || '').replace(/\D/g,'');
 function nextBillingDate(firstDate){
@@ -89,7 +97,7 @@ function renderForm(container,data,state) {
     const branch = data.franchise;
     const today = getTodayDate();
     const availability = new Map(data.availability.map(row=>[Number(row.id),row]));
-    const sessions = data.sessions.filter(row=>row.is_active && availability.has(Number(row.id)));
+    const sessions = data.sessions.filter(row=>row.is_active);
     const health = [['allergies','Known allergies or dietary restrictions?'],['medical','Medical conditions or medication needs?'],['care','Special care or accommodations?']];
     const people = [['parent','Primary guardian'],['second_parent','Second guardian'],['emergency_1','Emergency contact 1'],['emergency_2','Emergency contact 2']];
     container.innerHTML = '<style>'+styles+'</style><h2 class="en-heading">New Enrollment</h2><p class="en-note">'+escape(branch.branch_name||branch.name)+(state.context?.training_mode===true?' · Training mode':'')+'</p><p class="en-note">Enter the signed registration form. Records are created only after you review and save.</p>' +
@@ -99,7 +107,7 @@ function renderForm(container,data,state) {
       section('Emergency contacts','<p class="en-note en-full">Use a contact other than the parents.</p>'+person('emergency_1','Full name')+optional('extra_contact','Add second emergency contact',person('emergency_2','Full name')))+
       section('Authorized pickups','<p class="en-note en-full">Select only people authorized on the signed form.</p>'+people.map(([key,label])=>'<div data-pickup="'+key+'">'+check('pickup_'+key,label)+'</div>').join('')+'<div class="en-full" data-other-list></div><button class="en-button secondary en-full" type="button" data-add-pickup>Add another person</button>')+
       section('Health and care',health.map(([key,label])=>'<div class="en-full">'+healthChoice(key,label)+'<label class="en-field" data-health="'+key+'" hidden>Details and care instructions<textarea name="'+key+'_details" required disabled></textarea></label></div>').join(''))+
-      section('Program and schedule','<label class="en-field en-full">Program<select name="program" required>'+opt('','Select…')+['regular','special_needs'].filter(p=>sessions.some(s=>availability.get(Number(s.id)).program_type===p)).map(p=>opt(p,programLabel(p))).join('')+'</select></label><label class="en-field en-full">Session<select name="session_id" required>'+opt('','Choose program first')+'</select></label><p class="en-note en-full" data-schedule-note></p>'+field('start_date','First attendance date','date'))+
+      section('Program and schedule','<label class="en-field en-full">Program<select name="program" required>'+opt('','Select…')+['regular','special_needs'].map(p=>opt(p,programLabel(p))).join('')+'</select></label><label class="en-field en-full">Session<select name="session_id" required>'+opt('','Choose program first')+'</select></label><p class="en-note en-full" data-schedule-note></p>'+field('start_date','First attendance date','date'))+
       section('Tuition and billing',field('enrolled_date','Enrollment date','date')+field('tuition','Tuition (₱)','number',true,'min="0" step="0.01"')+field('billing_cycle_start','Billing cycle starts','date',true,'readonly')+field('next_bill_date','Next billing date','date',true,'readonly'))+
       section('Signed paper registration',check('signed','The signed enrollment form is on file at the branch.',true)+field('signed_date','Date signed','date',true,'max="'+escape(today)+'"'))+
       '<div class="en-actions"><button class="en-button" type="submit">Review enrollment</button></div><div class="en-status" role="status" data-status></div><div data-review></div></form>';
@@ -153,8 +161,8 @@ function renderForm(container,data,state) {
             if(fee!==''){el('tuition').value=fee;el('tuition').readOnly=true;}
             return;
         }
-        const available=availability.get(Number(s.id));
-        note.textContent=available.free+' available seat'+(available.free===1?'':'s')+'. Final availability is checked when saving.';
+        const free=availableSeats(availability.get(Number(s.id)));
+        note.textContent=free===null?'Capacity unavailable. Contact head office.':free+' available seat'+(free===1?'':'s')+'. Final availability is checked when saving.';
         if(isStandardSession(s)&&fee!==''){
             el('tuition').value=fee;
             el('tuition').readOnly=true;
@@ -163,10 +171,11 @@ function renderForm(container,data,state) {
         } else note.textContent+=' Enter the agreed tuition for this partial schedule.';
     }
     function updateSessions() {
-        const list=sessions.filter(s=>availability.get(Number(s.id)).program_type===el('program').value);
-        el('session_id').innerHTML=opt('',list.length?'Select session…':'No valid sessions available')+list.map(s=>{
-            const a=availability.get(Number(s.id));
-            return '<option value="'+escape(s.id)+'"'+(a.free>0?'':' disabled')+'>'+escape(dayLabel(s)+' · '+(a.free>0?a.free+' open':'Full'))+'</option>';
+        const program=el('program').value;
+        const list=program?sessions.filter(s=>sessionProgram(s,availability.get(Number(s.id)))===program):[];
+        el('session_id').innerHTML=opt('',!program?'Choose program first':list.length?'Select session…':'No sessions configured for this program')+list.map(s=>{
+            const free=availableSeats(availability.get(Number(s.id)));
+            return '<option value="'+escape(s.id)+'"'+(free>0?'':' disabled')+'>'+escape(dayLabel(s)+' · '+(free===null?'Capacity unavailable':free>0?free+' open':'Full'))+'</option>';
         }).join('');
         updateTuition();
     }
@@ -208,7 +217,7 @@ function renderForm(container,data,state) {
         if(!form.reportValidity())return;
         const v=fields(),s=selectedSession();
         const a=s&&availability.get(Number(s.id));
-        if(!s||!a||a.free<1)return message('Choose an available session.',true);
+        if(!s||sessionProgram(s,a)!==v.program||!(availableSeats(a)>0))return message('Choose an available session.',true);
         if(phone(v.phone).length<7)return message('Enter a valid parent phone number.',true);
         if(v.date_of_birth>today||v.date_of_birth>v.start_date||!v.start_date||v.billing_cycle_start!==v.start_date||!v.next_bill_date||v.next_bill_date!==nextBillingDate(v.start_date))return message('Check the birth, attendance and billing dates.',true);
         if(!people.some(([key])=>v['pickup_'+key]==='on')&&!form.querySelector('[data-other-pickup]'))return message('Select at least one authorized pickup person.',true);
@@ -252,5 +261,5 @@ function renderForm(container,data,state) {
     synchronizeOptional();
     updateSessions();
     updateBillingDates();
-    if(!sessions.some(s=>availability.get(Number(s.id)).free>0))message('No available enrollment schedules. Contact head office to check capacity and session configuration.',true);
+    if(!sessions.some(s=>['regular','special_needs'].includes(sessionProgram(s,availability.get(Number(s.id))))&&availableSeats(availability.get(Number(s.id)))>0))message('No available enrollment schedules. Contact head office to check capacity and session configuration.',true);
 }
