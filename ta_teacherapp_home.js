@@ -11,6 +11,7 @@ import{renderSeeYouTomorrowModule}from'./ta_see_you_tomorrow.js';
 import{renderReceiptUploadModule}from'./ta_receipt_upload.js';
 import{renderTeacherResourcesModule}from'./ta_teacher_resources.js';
 import{renderTeacherInformationModule}from'./ta_teacher_information.js';
+import{renderEnrollmentModule}from'./ta_enrollment.js?v=20261230-enrollment';
 import{renderRosterUpdatesModule}from'./ta_roster_updates.js?v=20261105-calendar-view';
 
 const tasks=[
@@ -20,7 +21,7 @@ const tasks=[
 {id:'see_tomorrow',icon:'🌞',title:'See You Tomorrow!',subtitle:"Prepare tomorrow's class lists.",renderer:renderSeeYouTomorrowModule},
 {id:'roster_updates',icon:'📅',title:'Class Rosters & Updates',subtitle:'Submit a roster or report a calendar change.',renderer:renderRosterUpdatesModule},
 {id:'receipt_upload',icon:'🧾',title:'Receipt Upload',subtitle:'Capture and save a receipt.',renderer:renderReceiptUploadModule},
-{id:'enrollment',icon:'📝',title:'Enrollment',subtitle:'Enroll a new student.',comingSoon:true},
+{id:'enrollment',icon:'📝',title:'Enrollment',subtitle:'Enroll a new student.',renderer:renderEnrollmentModule},
 {id:'teacher_resources',icon:'📂',title:'Teacher Resources',subtitle:'Sessions, worksheets, and forms.',renderer:renderTeacherResourcesModule},
 {id:'teacher_information',icon:'👩‍🏫',title:'Teacher Information',subtitle:'View teacher information.',renderer:renderTeacherInformationModule}
 ];
