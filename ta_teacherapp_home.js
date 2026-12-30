@@ -12,6 +12,7 @@ import{renderReceiptUploadModule}from'./ta_receipt_upload.js';
 import{renderTeacherResourcesModule}from'./ta_teacher_resources.js';
 import{renderTeacherInformationModule}from'./ta_teacher_information.js';
 import{renderEnrollmentModule}from'./ta_enrollment.js?v=20261230-heading-alignment';
+import{renderFamilyMessagesModule,getMessagingSummary}from'./ta_family_messages.js?v=20261230-communications';
 
 const tasks=[
 {id:'attendance',icon:'📋',title:'Attendance',subtitle:'Record class experiences and attendance.',renderer:renderAttendanceModule},
@@ -19,6 +20,7 @@ const tasks=[
 {id:'moments',icon:'✨',title:'Moments',subtitle:'Save a moment about a child.',renderer:renderMomentsModule},
 {id:'receipt_upload',icon:'🧾',title:'Receipt Upload',subtitle:'Capture and save a receipt.',renderer:renderReceiptUploadModule},
 {id:'enrollment',icon:'📝',title:'Enrollment',subtitle:'Enroll a new student.',renderer:renderEnrollmentModule},
+{id:'messages',icon:'💬',title:'Messaging',subtitle:'Messages, free trials and visits.',renderer:renderFamilyMessagesModule},
 {id:'teacher_resources',icon:'📂',title:'Teacher Resources',subtitle:'Sessions, worksheets, and forms.',renderer:renderTeacherResourcesModule},
 {id:'teacher_information',icon:'👩‍🏫',title:'Teacher Information',subtitle:'View teacher information.',renderer:renderTeacherInformationModule}
 ];
@@ -26,8 +28,8 @@ const tasks=[
 export function renderTeacherHome(){
 const stage=document.getElementById('teacherStage');
 if(!stage)return;
-// Restore the normal stage when leaving a scrolling enrollment.
-stage.style.removeProperty('overflow-y');
+// The home menu must remain scrollable as task cards are added.
+stage.style.overflowY='auto';
 stage.scrollTop=0;
 setActiveWorkspace('teacherStage');
 stage.innerHTML=`
@@ -49,6 +51,12 @@ requireTeacherLogin();
 stage.querySelectorAll('[data-teacher-task]:not([disabled])').forEach(button=>{
 button.addEventListener('click',()=>openTask(button.dataset.teacherTask));
 });
+const messagingStatus=stage.querySelector('[data-messaging-status]');
+if(messagingStatus)getMessagingSummary().then(({pendingCount})=>{
+if(!messagingStatus.isConnected)return;
+messagingStatus.textContent=pendingCount+' pending trial/visit'+(pendingCount===1?'':'s');
+messagingStatus.hidden=pendingCount===0;
+}).catch(()=>{/* Leave the badge hidden when the count cannot be verified. */});
 }
 
 function buildTaskButton(task){
@@ -61,6 +69,7 @@ ${comingSoon?'<span class="teacher-home-coming-soon">Coming Soon</span>':''}
 <span class="teacher-home-task-title">${task.title}</span>
 <span class="teacher-home-task-subtitle">${task.subtitle}</span>
 ${status?`<span class="teacher-home-task-status">${status}</span>`:''}
+${task.id==='messages'?'<span class="teacher-home-task-status" data-messaging-status hidden></span>':''}
 </button>`;
 }
 
@@ -69,8 +78,8 @@ if(taskId==='training_time'){renderTrainingTime();return;}
 const task=tasks.find(item=>item.id===taskId);
 const stage=document.getElementById('teacherStage');
 if(!task||!stage||task.comingSoon)return;
-// The legacy stage stylesheet clips overflow. Enrollment is a long form.
-if(taskId==='enrollment')stage.style.overflowY='auto';
+// The legacy stage stylesheet clips overflow. Enrollment and messaging need scroll.
+if(taskId==='enrollment'||taskId==='messages')stage.style.overflowY='auto';
 else stage.style.removeProperty('overflow-y');
 stage.scrollTop=0;
 stage.innerHTML=`
