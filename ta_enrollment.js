@@ -8,7 +8,7 @@ const SAVE_URL = API_BASE_URL + '/ta_enrollment_save';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const opt = (value, label) => '<option value="' + escape(value) + '">' + escape(label) + '</option>';
 const field = (key,label,type='text',required=true,extra='') => '<label class="en-field">' + escape(label) + (required?'':' (optional)') + '<input name="' + key + '" type="' + type + '"' + (required?' required':'') + ' ' + extra + '></label>';
-const choice = (key,label,options) => '<label class="en-field">' + escape(label) + '<select name="' + key + '" required>' + opt('','Select…') + options.map(v=>opt(v,v)).join('') + '</select></label>';
+const healthChoice = (key,label) => '<div class="en-field en-health-choice" role="group" aria-labelledby="en-health-'+key+'"><span id="en-health-'+key+'">'+escape(label)+'</span><div class="en-health-options">'+['Yes','No'].map(value=>'<label><input type="radio" name="'+key+'" value="'+value+'" required><span>'+value+'</span></label>').join('')+'</div></div>';
 const check = (key,label,required=false) => '<label class="en-check"><input type="checkbox" name="' + key + '"' + (required?' required':'') + '>' + escape(label) + '</label>';
 const person = (key,label) => field(key+'_name',label) + field(key+'_relationship','Relationship to child') + field(key+'_phone','Phone','tel');
 const optional = (key,label,content) => check(key,label) + '<div class="en-grid" data-optional="' + key + '" hidden>' + content + '</div>';
@@ -16,6 +16,20 @@ const section = (title,content) => { const id='en-section-'+title.toLowerCase().
 const programLabel = p => p === 'special_needs' ? 'Special needs' : 'Regular';
 const dayLabel = session => (session.scheduled_days || []).join(', ') + ' · ' + session.start_time_slot + '–' + session.end_time_slot;
 const phone = x => String(x || '').replace(/\D/g,'');
+function nextBillingDate(firstDate){
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(firstDate))return '';
+    const date=new Date(firstDate+'T00:00:00Z');
+    if(!Number.isFinite(date.getTime())||date.toISOString().slice(0,10)!==firstDate)return '';
+    date.setUTCDate(date.getUTCDate()+28);
+    return date.toISOString().slice(0,10);
+}
+function isStandardSession(session){
+    return session?.display===true;
+}
+function configuredFee(branch,program){
+    const fee=program==='special_needs'?branch.tuition_fee_special:program==='regular'?branch.tuition_fee:null;
+    return fee!==null&&fee!==undefined&&String(fee).trim()!==''&&Number.isFinite(Number(fee))&&Number(fee)>=0?String(fee):'';
+}
 const styles = `
 .teacher-enrollment .en-heading{margin:0;color:#172033;font-size:1.25rem}
 .teacher-enrollment .en-note{color:#475569;font-size:.86rem;line-height:1.45;margin:0}
@@ -25,6 +39,13 @@ const styles = `
 .teacher-enrollment .en-field{display:flex;flex-direction:column;gap:5px;color:#334155;font-size:.82rem;font-weight:700;min-width:0}
 .teacher-enrollment .en-field input,.teacher-enrollment .en-field select,.teacher-enrollment .en-field textarea{min-width:0;width:100%;box-sizing:border-box;background:#fff;border:1px solid #cbd5e1;border-radius:9px;padding:10px;font:inherit;font-size:16px;color:#0f172a}
 .teacher-enrollment .en-field textarea{min-height:74px;resize:vertical}
+.teacher-enrollment .en-health-options{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px}
+.teacher-enrollment .en-health-options label{position:relative;min-width:0;cursor:pointer}
+.teacher-enrollment .en-health-options input{position:absolute;width:1px;height:1px;opacity:0;padding:0;margin:0}
+.teacher-enrollment .en-health-options span{display:flex;align-items:center;justify-content:center;min-height:40px;padding:7px 12px;border:1px solid #cbd5e1;border-radius:9px;background:#fff;color:#0f766e;font-size:16px;font-weight:750;box-sizing:border-box}
+.teacher-enrollment .en-health-options input:checked+span{background:#0f766e;border-color:#0f766e;color:#fff}
+.teacher-enrollment .en-health-options input:focus-visible+span{outline:2px solid #0f766e;outline-offset:2px}
+.teacher-enrollment .en-health-options input:disabled+span{opacity:.65;cursor:not-allowed}
 .teacher-enrollment .en-check{display:flex;align-items:flex-start;gap:9px;color:#334155;font-size:.85rem;line-height:1.4}
 .teacher-enrollment .en-check input{flex:none;margin:3px 0 0;width:17px;height:17px}
 .teacher-enrollment .en-grid[data-optional],.teacher-enrollment .en-full{grid-column:1/-1}
@@ -77,9 +98,9 @@ function renderForm(container,data,state) {
       section('Student',field('child_name','Full name')+field('preferred_name','Preferred name')+field('date_of_birth','Date of birth','date',true,'max="'+escape(today)+'"')+field('gender','Gender','text',false)+field('primary_language','Primary language')+field('nationality','Nationality','text',false)+optional('different_address','Child lives at another address',field('home_address','Child’s home address')))+
       section('Emergency contacts','<p class="en-note en-full">Use a contact other than the parents.</p>'+person('emergency_1','Full name')+optional('extra_contact','Add second emergency contact',person('emergency_2','Full name')))+
       section('Authorized pickups','<p class="en-note en-full">Select only people authorized on the signed form.</p>'+people.map(([key,label])=>'<div data-pickup="'+key+'">'+check('pickup_'+key,label)+'</div>').join('')+'<div class="en-full" data-other-list></div><button class="en-button secondary en-full" type="button" data-add-pickup>Add another person</button>')+
-      section('Health and care',health.map(([key,label])=>'<div class="en-full">'+choice(key,label,['No','Yes'])+'<label class="en-field" data-health="'+key+'" hidden>Details and care instructions<textarea name="'+key+'_details" required disabled></textarea></label></div>').join(''))+
+      section('Health and care',health.map(([key,label])=>'<div class="en-full">'+healthChoice(key,label)+'<label class="en-field" data-health="'+key+'" hidden>Details and care instructions<textarea name="'+key+'_details" required disabled></textarea></label></div>').join(''))+
       section('Program and schedule','<label class="en-field en-full">Program<select name="program" required>'+opt('','Select…')+['regular','special_needs'].filter(p=>sessions.some(s=>availability.get(Number(s.id)).program_type===p)).map(p=>opt(p,programLabel(p))).join('')+'</select></label><label class="en-field en-full">Session<select name="session_id" required>'+opt('','Choose program first')+'</select></label><p class="en-note en-full" data-schedule-note></p>'+field('start_date','First attendance date','date'))+
-      section('Tuition and billing',field('enrolled_date','Enrollment date','date')+field('tuition','Tuition (₱)','number',true,'min="0" step="0.01"')+field('billing_cycle_start','Billing cycle starts','date')+field('next_bill_date','Next billing date','date'))+
+      section('Tuition and billing',field('enrolled_date','Enrollment date','date')+field('tuition','Tuition (₱)','number',true,'min="0" step="0.01"')+field('billing_cycle_start','Billing cycle starts','date',true,'readonly')+field('next_bill_date','Next billing date','date',true,'readonly'))+
       section('Signed paper registration',check('signed','The signed enrollment form is on file at the branch.',true)+field('signed_date','Date signed','date',true,'max="'+escape(today)+'"'))+
       '<div class="en-actions"><button class="en-button" type="submit">Review enrollment</button></div><div class="en-status" role="status" data-status></div><div data-review></div></form>';
     const form = container.querySelector('form');
@@ -89,6 +110,14 @@ function renderForm(container,data,state) {
     const message = (text,error=false)=>{status.textContent=text;status.classList.toggle('en-error',error);};
     let otherIndex=0, request=null, saving=false, uncertain=false;
     el('enrolled_date').value=today;
+    function updateBillingDates(){
+        const start=el('start_date').value;
+        const next=nextBillingDate(start);
+        el('billing_cycle_start').value=next?start:'';
+        el('next_bill_date').value=next;
+    }
+    el('start_date').addEventListener('input',updateBillingDates);
+    el('start_date').addEventListener('change',updateBillingDates);
     el('parent_id').addEventListener('change',()=>{
         const existing=data.parents.find(p=>String(p.id)===el('parent_id').value);
         el('parent_name').value=existing?.full_name||'';
@@ -115,17 +144,21 @@ function renderForm(container,data,state) {
     function selectedSession(){return sessions.find(s=>String(s.id)===el('session_id').value);}
     function updateTuition() {
         const s=selectedSession();
-        const fee=el('program').value==='special_needs'?branch.tuition_fee_special:branch.tuition_fee;
+        const fee=configuredFee(branch,el('program').value);
         const note=form.querySelector('[data-schedule-note]');
         el('tuition').readOnly=false;
         el('tuition').value='';
-        if(!s) {note.textContent='';return;}
+        if(!s) {
+            note.textContent='';
+            if(fee!==''){el('tuition').value=fee;el('tuition').readOnly=true;}
+            return;
+        }
         const available=availability.get(Number(s.id));
         note.textContent=available.free+' available seat'+(available.free===1?'':'s')+'. Final availability is checked when saving.';
-        if(s.display===true && fee!==null && fee!==undefined && fee!=='' && Number.isFinite(Number(fee))){
-            el('tuition').value=String(fee);
+        if(isStandardSession(s)&&fee!==''){
+            el('tuition').value=fee;
             el('tuition').readOnly=true;
-        }else if(s.display===true){
+        }else if(isStandardSession(s)){
             note.textContent+=' Standard tuition is not configured. Contact head office before saving.';
         } else note.textContent+=' Enter the agreed tuition for this partial schedule.';
     }
@@ -171,14 +204,15 @@ function renderForm(container,data,state) {
     form.addEventListener('submit',event=>{
         event.preventDefault();
         if(saving||uncertain)return;
+        updateBillingDates();
         if(!form.reportValidity())return;
         const v=fields(),s=selectedSession();
         const a=s&&availability.get(Number(s.id));
         if(!s||!a||a.free<1)return message('Choose an available session.',true);
         if(phone(v.phone).length<7)return message('Enter a valid parent phone number.',true);
-        if(v.date_of_birth>today||v.date_of_birth>v.start_date||v.next_bill_date<v.billing_cycle_start)return message('Check the birth, attendance and billing dates.',true);
+        if(v.date_of_birth>today||v.date_of_birth>v.start_date||!v.start_date||v.billing_cycle_start!==v.start_date||!v.next_bill_date||v.next_bill_date!==nextBillingDate(v.start_date))return message('Check the birth, attendance and billing dates.',true);
         if(!people.some(([key])=>v['pickup_'+key]==='on')&&!form.querySelector('[data-other-pickup]'))return message('Select at least one authorized pickup person.',true);
-        if(s.display===true&&(!el('tuition').readOnly||!v.tuition))return message('Standard tuition must be configured by head office.',true);
+        if(isStandardSession(s)&&(!el('tuition').readOnly||!v.tuition||v.tuition!==configuredFee(branch,v.program)))return message('Standard tuition must be configured by head office.',true);
         request={request_key:crypto.randomUUID(),franchise_id:Number(branch.id),session_id:Number(s.id),parent_id:Number(el('parent_id').value),journey_id:0,event_id:0,form:v,schedule:[s.start_time_slot,s.end_time_slot,s.scheduled_days.slice().sort().join(','),s.display].join('|')};
         review.innerHTML='<section class="en-review"><h3>Review enrollment</h3><p><strong>Child:</strong> '+escape(v.child_name)+'</p><p><strong>Parent:</strong> '+escape(v.parent_name)+' · '+escape(v.phone)+'</p><p><strong>Branch:</strong> '+escape(branch.branch_name||branch.name)+'</p><p><strong>Schedule:</strong> '+escape(dayLabel(s))+' · '+escape(programLabel(v.program))+'</p><p><strong>Starts:</strong> '+escape(v.start_date)+' · <strong>Tuition:</strong> ₱'+escape(v.tuition)+'</p><p><strong>Billing:</strong> '+escape(v.billing_cycle_start)+' → '+escape(v.next_bill_date)+'</p><div class="en-actions"><button type="button" class="en-button secondary" data-edit>Return to form</button><button type="button" class="en-button" data-save>Save enrollment</button></div><p class="en-status" role="status" data-save-status></p></section>';
         review.querySelector('[data-edit]').onclick=()=>{clearReview();form.scrollIntoView({block:'start'});};
@@ -217,5 +251,6 @@ function renderForm(container,data,state) {
     }
     synchronizeOptional();
     updateSessions();
+    updateBillingDates();
     if(!sessions.some(s=>availability.get(Number(s.id)).free>0))message('No available enrollment schedules. Contact head office to check capacity and session configuration.',true);
 }
