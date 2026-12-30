@@ -78,8 +78,8 @@ stage.innerHTML=`
 <button type="button" class="teacher-home-back" id="teacherHomeBack">← Back</button>
 <div id="teacherHomeWorkspace"></div>
 </section>`;
-document.getElementById('teacherHomeBack')?.addEventListener('click',()=>{
-if(taskId==='media'&&!leaveMediaTask())return;
+document.getElementById('teacherHomeBack')?.addEventListener('click',async()=>{
+if(taskId==='media'&&!(await leaveMediaTask()))return;
 renderTeacherHome();
 });
 setActiveWorkspace('teacherHomeWorkspace');
@@ -92,19 +92,19 @@ if(workspace)workspace.textContent=error instanceof Error?error.message:'Unable 
 }
 }
 
-function leaveMediaTask(){
+async function leaveMediaTask(){
 const session=getMediaSession();
 // Do not navigate while an upload or asynchronous class load is still running.
 if(session.isSaving||session.saveProgress.visible){
-window.alert('Please wait until the media save finishes.');
+await showMediaExitPopup({title:'Saving media',message:'Please wait until the media save finishes.'});
 return false;
 }
 if(session.isLoadingSessions||session.isLoadingTask){
-window.alert('Please wait until the class information finishes loading.');
+await showMediaExitPopup({title:'Loading class information',message:'Please wait until the class information finishes loading.'});
 return false;
 }
 if(session.items.length&&!session.items.every(item=>item.saveStatus==='saved')){
-if(!window.confirm('Leave Capture Media? Unsaved media selections will be discarded. Your original files will not be deleted.'))return false;
+if(!await showMediaExitPopup({title:'Leave Capture Media?',message:'Unsaved media selections will be discarded. Your original files will not be deleted.',confirmLabel:'Leave'}))return false;
 }
 clearSavedMedia();
 clearSelectedMediaSession();
@@ -113,6 +113,57 @@ setAvailableSessions([]);
 session.sessionLoadError=null;
 session.saveError=null;
 return true;
+}
+
+// Reuse the media editor's glass panel and teal/white action buttons.
+function showMediaExitPopup({title,message,confirmLabel}){
+return new Promise(resolve=>{
+const dialog=document.createElement('dialog');
+dialog.className='teacher-media-overlay';
+dialog.setAttribute('aria-labelledby','media-exit-title');
+dialog.setAttribute('aria-describedby','media-exit-message');
+dialog.style.cssText='margin:0;width:auto;height:auto;max-width:none;max-height:none;border:0;box-sizing:border-box;color:inherit';
+const panel=document.createElement('section');
+panel.className='teacher-media-editor-panel';
+panel.style.cssText='width:min(440px,100%);box-sizing:border-box;padding:18px;gap:14px';
+const heading=document.createElement('div');
+heading.className='teacher-media-editor-heading';
+const titleElement=document.createElement('strong');
+titleElement.id='media-exit-title';
+titleElement.style.fontSize='1rem';
+titleElement.textContent=title;
+heading.appendChild(titleElement);
+const description=document.createElement('p');
+description.id='media-exit-message';
+description.style.cssText='margin:0;font-size:.9rem;line-height:1.5;color:#334155';
+description.textContent=message;
+const actions=document.createElement('div');
+actions.className='teacher-media-editor-actions';
+function action(label,className,value){
+const button=document.createElement('button');
+button.type='button';
+button.className=className;
+button.style.fontSize='.85rem';
+button.textContent=label;
+button.addEventListener('click',()=>dialog.close(value));
+actions.appendChild(button);
+return button;
+}
+const first=confirmLabel?action('Cancel','teacher-media-editor-cancel','cancel'):action('OK','teacher-media-editor-done','cancel');
+first.autofocus=true;
+if(confirmLabel)action(confirmLabel,'teacher-media-editor-done','leave');
+panel.append(heading,description,actions);
+dialog.appendChild(panel);
+dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close('cancel');});
+dialog.addEventListener('cancel',event=>{event.preventDefault();dialog.close('cancel');});
+dialog.addEventListener('close',()=>{
+const shouldLeave=dialog.returnValue==='leave';
+dialog.remove();
+resolve(shouldLeave);
+},{once:true});
+document.body.appendChild(dialog);
+dialog.showModal();
+});
 }
 
 function getAttendanceStatus(){
