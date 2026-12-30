@@ -12,7 +12,7 @@ const choice = (key,label,options) => '<label class="en-field">' + escape(label)
 const check = (key,label,required=false) => '<label class="en-check"><input type="checkbox" name="' + key + '"' + (required?' required':'') + '>' + escape(label) + '</label>';
 const person = (key,label) => field(key+'_name',label) + field(key+'_relationship','Relationship to child') + field(key+'_phone','Phone','tel');
 const optional = (key,label,content) => check(key,label) + '<div class="en-grid" data-optional="' + key + '" hidden>' + content + '</div>';
-const section = (title,content) => '<fieldset class="en-section"><legend>' + escape(title) + '</legend><div class="en-grid">' + content + '</div></fieldset>';
+const section = (title,content) => { const id='en-section-'+title.toLowerCase().replace(/[^a-z0-9]+/g,'-'); return '<section class="en-section" role="group" aria-labelledby="'+id+'"><h3 class="en-section-heading" id="'+id+'">'+escape(title)+'</h3><div class="en-grid">'+content+'</div></section>'; };
 const programLabel = p => p === 'special_needs' ? 'Special needs' : 'Regular';
 const dayLabel = session => (session.scheduled_days || []).join(', ') + ' · ' + session.start_time_slot + '–' + session.end_time_slot;
 const phone = x => String(x || '').replace(/\D/g,'');
@@ -20,7 +20,7 @@ const styles = `
 .teacher-enrollment .en-heading{margin:0;color:#172033;font-size:1.25rem}
 .teacher-enrollment .en-note{color:#475569;font-size:.86rem;line-height:1.45;margin:0}
 .teacher-enrollment .en-section{min-width:0;margin:0 0 12px;padding:12px;border:1px solid #d7e0e9;border-radius:15px;background:rgba(255,255,255,.75)}
-.teacher-enrollment .en-section legend{padding:0 6px;color:#164e63;font-size:.98rem;font-weight:800}
+.teacher-enrollment .en-section-heading{margin:0 0 12px;padding:0;color:#164e63;font-size:.98rem;font-weight:800;line-height:1.3;text-align:left}
 .teacher-enrollment .en-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .teacher-enrollment .en-field{display:flex;flex-direction:column;gap:5px;color:#334155;font-size:.82rem;font-weight:700;min-width:0}
 .teacher-enrollment .en-field input,.teacher-enrollment .en-field select,.teacher-enrollment .en-field textarea{min-width:0;width:100%;box-sizing:border-box;background:#fff;border:1px solid #cbd5e1;border-radius:9px;padding:10px;font:inherit;font-size:16px;color:#0f172a}
