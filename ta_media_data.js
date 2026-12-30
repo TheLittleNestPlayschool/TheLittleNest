@@ -2,6 +2,8 @@
 const MEDIA_SESSION_API=
 'https://x58r-xped-p4y6.n7e.xano.io/api:EpDLPKN0/ta_get_session';
 
+import{API_URLS}from'./ta_config.js';
+
 const MEDIA_TASK_API=
 'https://x58r-xped-p4y6.n7e.xano.io/api:EpDLPKN0/ta_get_media_task';
 
@@ -52,7 +54,8 @@ responseData?.sessions
 
 export async function loadMediaTaskData(
 sessionId,
-state
+state,
+sessionDate=null
 ){
 const url=
 new URL(
@@ -90,7 +93,7 @@ responseData,
 );
 }
 
-return{
+const task={
 user:
 responseData?.user||
 null,
@@ -115,6 +118,41 @@ responseData?.student_by_location
 :[]
 )
 };
+
+if(!sessionDate)return task;
+const attendanceUrl=new URL(API_URLS.getSessionAttendance);
+attendanceUrl.searchParams.set('session_id',String(sessionId));
+attendanceUrl.searchParams.set('session_date',sessionDate);
+const attendanceResponse=await fetch(attendanceUrl.toString(),{
+method:'GET',headers:buildRequestHeaders(state)
+});
+const attendance=await readResponseData(attendanceResponse);
+if(!attendanceResponse.ok)throw new Error(getApiErrorMessage(attendance,'Unable to load attendance for this class date.'));
+if(!Array.isArray(attendance?.expected_students)||!Array.isArray(attendance?.attendance_records)){
+throw new Error('The session roster response is incomplete.');
+}
+task.studentsBySession=buildDatedRoster(attendance,task.studentsByLocation);
+return task;
+}
+
+/* Attendance overrides the current enrollment roster when recorded. */
+export function buildDatedRoster(attendance,locationStudents=[]){
+const expected=attendance.expected_students;
+const records=attendance.attendance_records;
+const byId=new Map();
+for(const student of [...locationStudents,...expected]){
+const id=Number(student?.id);
+if(id>0)byId.set(id,{...byId.get(id),...student});
+}
+const ids=records.length
+?records.filter(record=>String(record?.attendance_status||record?.status||'').trim().toLowerCase()==='present').map(record=>Number(record.student_id||record.student?.id))
+:expected.map(student=>Number(student.id));
+return [...new Set(ids.filter(id=>id>0))].map(id=>{
+const student=byId.get(id)||records.find(record=>Number(record.student_id||record.student?.id)===id)?.student||{id,name:`Student ${id}`};
+// Current activity status must not hide a child who attended a past class.
+const {is_active,...rosterStudent}=student;
+return {...rosterStudent,id};
+}).sort((a,b)=>String(a.name||a.first_name||'').localeCompare(String(b.name||b.first_name||'')));
 }
 
 /*  Prepare Media Upload Batch */
