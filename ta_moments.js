@@ -3,14 +3,17 @@ import{getState}from'./ta_state.js';
 import{apiRequest}from'./ta_api.js';
 import{API_URLS}from'./ta_config.js';
 import{getTodayDate}from'./ta_startup_helpers.js';
+import{loadMediaSessions,loadMediaTaskData}from'./ta_media_data.js';
 
 export function renderMomentsModule(){
 clearWorkspace();
 const workspace=getWorkspace();
 if(!workspace)return;
 const state=getState();
-const students=Array.isArray(state.locationStudents)?state.locationStudents:[];
-const sessions=getAvailableSessions(state);
+let students=[];
+let sessions=[];
+let rosterRequest=0;
+let loadingRoster=false;
 const selected=new Map();
 let saving=false;
 const container=document.createElement('section');
@@ -62,18 +65,40 @@ available.forEach(session=>sessionSelect.add(new Option(getSessionLabel(session)
 sessionSelect.disabled=saving||!available.length;
 resetStudents();
 }
-function resetStudents(){
+async function resetStudents(){
+const request=++rosterRequest;
 selected.clear();
+students=[];
+loadingRoster=false;
 const sessionId=Number(sessionSelect.value);
+const sessionDate=dateInput.value;
 if(sessionId)container.dataset.sessionId=String(sessionId);else delete container.dataset.sessionId;
-renderStudents();
 status.textContent='';
+if(!sessionId||!sessionDate){renderStudents();return;}
+loadingRoster=true;
+renderStudents();
+status.textContent='Loading students for this class date...';
+try{
+const data=await loadMediaTaskData(sessionId,state,sessionDate);
+if(request!==rosterRequest||!container.isConnected)return;
+students=data.studentsBySession;
+status.textContent=students.length?'':'No students found for this session and date.';
+}catch(error){
+if(request!==rosterRequest||!container.isConnected)return;
+status.textContent=error?.message||'Unable to load students for this session.';
+}finally{
+if(request===rosterRequest&&container.isConnected){
+loadingRoster=false;
+renderStudents();
+}
+}
 }
 function renderStudents(){
 const sessionId=Number(sessionSelect.value);
 const remaining=students.filter(student=>student?.id&&!selected.has(Number(student.id)));
 renderStudentOptions(studentSelect,sessionId?remaining:[],sessionId);
-studentSelect.disabled=saving||!sessionId||studentSelect.options.length===1;
+studentSelect.disabled=saving||loadingRoster||!sessionId||studentSelect.options.length===1;
+saveButton.disabled=saving||loadingRoster;
 selectedSection.style.display=selected.size?'flex':'none';
 selectedList.replaceChildren();
 selected.forEach((student,id)=>{
@@ -95,14 +120,27 @@ if(student)selected.set(id,student);
 renderStudents();
 status.textContent='';
 }
+sessionSelect.disabled=true;
+dateInput.disabled=true;
+status.textContent='Loading class sessions...';
+loadMediaSessions(state).then(data=>{
+if(!container.isConnected)return;
+sessions=getAvailableSessions(data.sessions);
+dateInput.disabled=false;
 renderSessions();
+if(!sessions.length)status.textContent='No class sessions are available for this branch.';
+}).catch(error=>{
+if(!container.isConnected)return;
+dateInput.disabled=false;
+status.textContent=error?.message||'Unable to load class sessions.';
+});
 dateInput.addEventListener('change',renderSessions);
 sessionSelect.addEventListener('change',resetStudents);
 studentSelect.addEventListener('change',()=>addStudent(studentSelect));
 
 /*   Save one moment for each selected student*/
 saveButton.addEventListener('click',async()=>{
-if(saving)return;
+if(saving||loadingRoster)return;
 const sessionDate=dateInput.value;
 const sessionId=Number(sessionSelect.value);
 const moment=textarea.value.trim();
@@ -144,7 +182,7 @@ renderStudents();
 function renderStudentOptions(select,students,sessionId){
 select.replaceChildren(new Option('Choose a student...',''));
 const sorted=[...students].sort((a,b)=>getStudentName(a).localeCompare(getStudentName(b)));
-const groups=[['Selected Session',sorted.filter(student=>Number(student.session_enrolled)===sessionId)],['Other Sessions',sorted.filter(student=>Number(student.session_enrolled)!==sessionId)]];
+const groups=[['Selected Session',sorted]];
 groups.forEach(([label,items])=>{
 if(!items.length)return;
 const group=document.createElement('optgroup');
@@ -153,8 +191,8 @@ items.forEach(student=>group.appendChild(new Option(getStudentName(student),Stri
 select.appendChild(group);
 });
 }
-function getAvailableSessions(state){
-const sessions=Array.isArray(state?.context?.sessions)?state.context.sessions:[];
+function getAvailableSessions(sessions){
+if(!Array.isArray(sessions))return[];
 return sessions.filter(session=>session?.id&&!isFalseValue(session.is_active)&&!isFalseValue(session.display)).sort((a,b)=>getSessionStart(a).localeCompare(getSessionStart(b)));
 }
 function getSessionsForDate(sessions,dateValue){
@@ -171,11 +209,10 @@ return value.split(',');
 }
 function getSessionLabel(session){
 const name=String(session?.name||'').trim();
-if(name)return name;
 const start=getSessionStart(session);
 const end=String(session?.end_time_slot||session?.end_time||session?.session_end||session?.time_end||'');
-if(start&&end)return`${start} - ${end}`;
-return start||end||`Session ${session?.id||''}`;
+if(start&&end)return name?`${name} · ${start} - ${end}`:`${start} - ${end}`;
+return name||start||end||`Session ${session?.id||''}`;
 }
 function getSessionStart(session){
 return String(session?.start_time_slot||session?.start_time||session?.session_start||session?.time_start||'');
