@@ -277,7 +277,8 @@ try{
 const data=
 await loadMediaTaskData(
 session.sessionId,
-getState()
+getState(),
+session.sessionDate
 );
 
 applyMediaTaskData(
