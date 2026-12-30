@@ -20,7 +20,13 @@ function sessionProgram(session, capacity) {
 function availableSeats(capacity) {
     if (capacity?.free == null || String(capacity.free).trim() === '') return null;
     const count = Number(capacity.free);
-    return Number.isFinite(count) ? Math.max(0, count) : null;
+    return Number.isFinite(count) ? count : null;
+}
+function capacityLabel(session,capacity) {
+    const free=availableSeats(capacity);
+    const limit=session?.max_students??capacity?.max_students;
+    const prefix=limit!=null&&String(limit).trim()!==''?'Limit '+limit+' · ':'';
+    return prefix+(free===null?'Availability unknown':free>0?free+' open':free===0?'Full':Math.abs(free)+' over capacity');
 }
 const dayLabel = session => (session.scheduled_days || []).join(', ') + ' · ' + session.start_time_slot + '–' + session.end_time_slot;
 const phone = x => String(x || '').replace(/\D/g,'');
@@ -84,7 +90,7 @@ export async function renderEnrollmentModule(state) {
         if (!container.isConnected) return;
         const expected = Number(state?.teacher?.franchise_id || state?.context?.teacher?.franchise_id || state?.user?.franchise_id);
         if (!data?.franchise?.id || !expected || Number(data.franchise.id) !== expected) throw new Error('Could not confirm your branch. Please sign in again.');
-        if (!Array.isArray(data.sessions) || !Array.isArray(data.parents) || !Array.isArray(data.availability)) throw new Error('Enrollment data is not ready. Contact head office.');
+        if (!Array.isArray(data.sessions) || !Array.isArray(data.parents)) throw new Error('Enrollment data is not ready. Contact head office.');
         renderForm(container, data, state);
     } catch (error) {
         if (!container.isConnected) return;
@@ -96,7 +102,7 @@ export async function renderEnrollmentModule(state) {
 function renderForm(container,data,state) {
     const branch = data.franchise;
     const today = getTodayDate();
-    const availability = new Map(data.availability.map(row=>[Number(row.id),row]));
+    const availability = new Map((Array.isArray(data.availability)?data.availability:[]).map(row=>[Number(row.id),row]));
     const sessions = data.sessions.filter(row=>row.is_active);
     const health = [['allergies','Known allergies or dietary restrictions?'],['medical','Medical conditions or medication needs?'],['care','Special care or accommodations?']];
     const people = [['parent','Primary guardian'],['second_parent','Second guardian'],['emergency_1','Emergency contact 1'],['emergency_2','Emergency contact 2']];
@@ -161,8 +167,7 @@ function renderForm(container,data,state) {
             if(fee!==''){el('tuition').value=fee;el('tuition').readOnly=true;}
             return;
         }
-        const free=availableSeats(availability.get(Number(s.id)));
-        note.textContent=free===null?'Capacity unavailable. Contact head office.':free+' available seat'+(free===1?'':'s')+'. Final availability is checked when saving.';
+        note.textContent=capacityLabel(s,availability.get(Number(s.id)))+'. Capacity is for reference only.';
         if(isStandardSession(s)&&fee!==''){
             el('tuition').value=fee;
             el('tuition').readOnly=true;
@@ -174,8 +179,7 @@ function renderForm(container,data,state) {
         const program=el('program').value;
         const list=program?sessions.filter(s=>sessionProgram(s,availability.get(Number(s.id)))===program):[];
         el('session_id').innerHTML=opt('',!program?'Choose program first':list.length?'Select session…':'No sessions configured for this program')+list.map(s=>{
-            const free=availableSeats(availability.get(Number(s.id)));
-            return '<option value="'+escape(s.id)+'"'+(free>0?'':' disabled')+'>'+escape(dayLabel(s)+' · '+(free===null?'Capacity unavailable':free>0?free+' open':'Full'))+'</option>';
+            return opt(s.id,dayLabel(s)+' · '+capacityLabel(s,availability.get(Number(s.id))));
         }).join('');
         updateTuition();
     }
@@ -217,7 +221,7 @@ function renderForm(container,data,state) {
         if(!form.reportValidity())return;
         const v=fields(),s=selectedSession();
         const a=s&&availability.get(Number(s.id));
-        if(!s||sessionProgram(s,a)!==v.program||!(availableSeats(a)>0))return message('Choose an available session.',true);
+        if(!s||sessionProgram(s,a)!==v.program)return message('Choose a session for the selected program.',true);
         if(phone(v.phone).length<7)return message('Enter a valid parent phone number.',true);
         if(v.date_of_birth>today||v.date_of_birth>v.start_date||!v.start_date||v.billing_cycle_start!==v.start_date||!v.next_bill_date||v.next_bill_date!==nextBillingDate(v.start_date))return message('Check the birth, attendance and billing dates.',true);
         if(!people.some(([key])=>v['pickup_'+key]==='on')&&!form.querySelector('[data-other-pickup]'))return message('Select at least one authorized pickup person.',true);
@@ -261,5 +265,5 @@ function renderForm(container,data,state) {
     synchronizeOptional();
     updateSessions();
     updateBillingDates();
-    if(!sessions.some(s=>['regular','special_needs'].includes(sessionProgram(s,availability.get(Number(s.id))))&&availableSeats(availability.get(Number(s.id)))>0))message('No available enrollment schedules. Contact head office to check capacity and session configuration.',true);
+    if(!sessions.some(s=>['regular','special_needs'].includes(sessionProgram(s,availability.get(Number(s.id))))))message('No active enrollment schedules. Contact head office to check session configuration.',true);
 }
