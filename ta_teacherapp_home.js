@@ -29,6 +29,9 @@ const tasks=[
 export function renderTeacherHome(){
 const stage=document.getElementById('teacherStage');
 if(!stage)return;
+// Restore the normal stage when leaving a scrolling enrollment.
+stage.style.removeProperty('overflow-y');
+stage.scrollTop=0;
 setActiveWorkspace('teacherStage');
 stage.innerHTML=`
 <section class="teacher-home">
@@ -69,6 +72,10 @@ if(taskId==='training_time'){renderTrainingTime();return;}
 const task=tasks.find(item=>item.id===taskId);
 const stage=document.getElementById('teacherStage');
 if(!task||!stage||task.comingSoon)return;
+// The legacy stage stylesheet clips overflow. Enrollment is a long form.
+if(taskId==='enrollment')stage.style.overflowY='auto';
+else stage.style.removeProperty('overflow-y');
+stage.scrollTop=0;
 stage.innerHTML=`
 <section class="teacher-home-module">
 <button type="button" class="teacher-home-back" id="teacherHomeBack">← Back</button>
